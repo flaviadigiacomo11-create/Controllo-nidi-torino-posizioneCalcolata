@@ -32,7 +32,7 @@ jobs:
           echo "===== TEST COMUNE HTTP ====="
           curl -I -v --connect-timeout 15 --max-time 25 http://www.comune.torino.it/ || true
 
-      - run: python controllo_nidi.py
+      - run: python PosizioneEffettiva.py
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
