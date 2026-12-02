@@ -3,7 +3,7 @@ name: Controllo Nidi Torino 2
 
 on:
   schedule:
-    - cron: '27 12 * * 2'
+    - cron: '23 12 * * 2'
 
   workflow_dispatch:
 
