@@ -334,6 +334,24 @@ def cerca_codice_in_pdf(url_pdf, nome_nido):
     if candidati_non_in_graduatoria > posizione_nominale - 1:
 
         raise ValueError(
+            "Errore nel conteggio: candidati non in graduatoria "
+            "superiori alle posizioni precedenti."
+        )
+
+    posizione_effettiva = (
+        posizione_nominale - candidati_non_in_graduatoria
+    )
+
+    return {
+        "posizione_nominale": posizione_nominale,
+        "posizione_effettiva": posizione_effettiva,
+        "stato": stato_personale,
+        "candidati_non_in_graduatoria":
+            candidati_non_in_graduatoria,
+        "candidati_in_graduatoria":
+            candidati_in_graduatoria,
+        "frequenza": frequenza
+    }
 def cerca_codice_in_pdf(url_pdf, nome_nido):
 
     print(f"\nScarico {url_pdf}")
