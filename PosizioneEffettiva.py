@@ -105,6 +105,22 @@ def trova_pdf():
 # ESTRAZIONE DEI SINGOLI CANDIDATI
 # ==========================================
 
+def rileva_frequenza_pdf(testo):
+
+    intestazione = testo[:5000].lower()
+
+    match = re.search(
+        r"tempo\s+(lungo|breve)",
+        intestazione
+    )
+
+    if not match:
+        raise ValueError(
+            "Impossibile identificare Tempo Lungo o Tempo Breve "
+            "nell'intestazione del PDF."
+        )
+
+    return "Tempo " + match.group(1).capitalize()
 def estrai_candidati(testo):
 
     candidati = []
@@ -145,12 +161,7 @@ def estrai_candidati(testo):
 # ESTRAZIONE DELLO STATO DELLA PREFERENZA
 # ==========================================
 
-def estrai_stato_preferenza(record, nome_nido):
-
-    # Individua le singole preferenze:
-    # 1) Nido ... - Tempo lungo - Stato
-    # 2) Nido ... - Tempo lungo - Stato
-    # ecc.
+def estrai_stato_preferenza(record, nome_nido, frequenza):
 
     preferenze = list(
         re.finditer(r"(?<!\d)(\d{1,2})\)\s*", record)
@@ -167,7 +178,6 @@ def estrai_stato_preferenza(record, nome_nido):
 
         preferenza = record[inizio:fine]
 
-        # Rimuove eventuali intestazioni e piè di pagina
         preferenza = re.sub(
             r"Pagina\s+\d+\s+di\s+\d+.*$",
             "",
@@ -175,30 +185,43 @@ def estrai_stato_preferenza(record, nome_nido):
             flags=re.IGNORECASE | re.DOTALL
         )
 
-        # Verifica che sia proprio il nido richiesto
-        if nome_nido.lower() not in preferenza.lower():
+        # Verifica il nido
+        if nome_nido.casefold() not in preferenza.casefold():
             continue
 
-        # Cerca esclusivamente TEMPO LUNGO
-        match_stato = re.search(
-            r"-\s*Tempo\s+lungo\s*-\s*(.*?)\s*$",
-            preferenza,
-            flags=re.IGNORECASE | re.DOTALL
+        # Verifica la frequenza esatta del PDF
+        pattern_frequenza = (
+            r"\b" + re.escape(frequenza) + r"\b"
         )
 
-        if match_stato:
+        match_frequenza = re.search(
+            pattern_frequenza,
+            preferenza,
+            flags=re.IGNORECASE
+        )
 
-            stato = match_stato.group(1).strip()
+        if not match_frequenza:
+            continue
 
-            stato = re.sub(
-                r"\s+",
-                " ",
-                stato
-            )
+        # Lo stato si trova subito dopo la frequenza
+        testo_successivo = preferenza[match_frequenza.end():]
 
-            return stato
+        testo_successivo = re.sub(
+            r"^\s*[-–—]\s*",
+            "",
+            testo_successivo
+        )
 
-    # Nessuna preferenza per quel nido
+        testo_successivo = re.sub(
+            r"\s+",
+            " ",
+            testo_successivo
+        ).strip()
+
+        # Il primo campo dopo la frequenza è lo stato
+        if testo_successivo:
+            return testo_successivo.split(" - ")[0].strip()
+
     return None
 
 
@@ -311,39 +334,125 @@ def cerca_codice_in_pdf(url_pdf, nome_nido):
     if candidati_non_in_graduatoria > posizione_nominale - 1:
 
         raise ValueError(
-            "Errore: numero di candidati non in graduatoria "
-            "superiore alle posizioni precedenti."
+def cerca_codice_in_pdf(url_pdf, nome_nido):
+
+    print(f"\nScarico {url_pdf}")
+
+    r = requests.get(
+        url_pdf,
+        headers=headers,
+        timeout=60
+    )
+
+    r.raise_for_status()
+
+    contenuto = io.BytesIO(r.content)
+
+    testo_completo = ""
+
+    with pdfplumber.open(contenuto) as pdf:
+
+        for pagina in pdf.pages:
+            testo_completo += (pagina.extract_text() or "") + "\n"
+
+    # Identifica la categoria del PDF
+    frequenza = rileva_frequenza_pdf(testo_completo)
+
+    print(f"Nido: {nome_nido}")
+    print(f"Frequenza PDF: {frequenza}")
+
+    # Estrae i candidati
+    candidati = estrai_candidati(testo_completo)
+
+    # Elimina eventuali duplicati dello stesso codice
+    candidati_unici = {}
+
+    for candidato in candidati:
+        candidati_unici[candidato["codice"]] = candidato
+
+    candidati = list(candidati_unici.values())
+
+    # Individua il candidato
+    mio_candidato = next(
+        (
+            c for c in candidati
+            if c["codice"] == CODICE
+        ),
+        None
+    )
+
+    if mio_candidato is None:
+        return None
+
+    posizione_nominale = mio_candidato["posizione"]
+
+    # Stato della propria preferenza
+    stato_personale = estrai_stato_preferenza(
+        mio_candidato["testo"],
+        NOMI_COMPLETI_NIDI[nome_nido],
+        frequenza
+    )
+
+    if stato_personale is None:
+        raise ValueError(
+            f"Stato della preferenza non leggibile per {nome_nido} "
+            f"- {frequenza}"
         )
 
-    # Calcolo posizione effettiva
+    candidati_non_in_graduatoria = 0
+    candidati_in_graduatoria = 0
+
+    codici_controllati = set()
+
+    for candidato in candidati:
+
+        posizione = candidato["posizione"]
+
+        # Solo posizioni precedenti alla propria
+        if not (1 <= posizione < posizione_nominale):
+            continue
+
+        if candidato["codice"] in codici_controllati:
+            continue
+
+        codici_controllati.add(candidato["codice"])
+
+        stato = estrai_stato_preferenza(
+            candidato["testo"],
+            NOMI_COMPLETI_NIDI[nome_nido],
+            frequenza
+        )
+
+        # Esclude chi non ha la preferenza richiesta
+        if stato is None:
+            continue
+
+        if stato.casefold() == "in graduatoria":
+            candidati_in_graduatoria += 1
+        else:
+            candidati_non_in_graduatoria += 1
+
+    # Controllo di sicurezza
+    if candidati_non_in_graduatoria > posizione_nominale - 1:
+        raise ValueError(
+            "Errore nel conteggio: candidati non in graduatoria "
+            "superiori alle posizioni precedenti."
+        )
+
     posizione_effettiva = (
         posizione_nominale - candidati_non_in_graduatoria
     )
 
-    # Controllo coerenza
-    if posizione_effettiva < 1:
-
-        raise ValueError(
-            "Posizione effettiva non valida."
-        )
-
-    risultato = {
-
+    return {
         "posizione_nominale": posizione_nominale,
-
         "posizione_effettiva": posizione_effettiva,
-
         "stato": stato_personale,
-
         "candidati_non_in_graduatoria":
             candidati_non_in_graduatoria,
-
         "candidati_in_graduatoria":
-            candidati_in_graduatoria
-
+            candidati_in_graduatoria,
+        "frequenza": frequenza
     }
-
-    return risultato
 
 
 # ==========================================
