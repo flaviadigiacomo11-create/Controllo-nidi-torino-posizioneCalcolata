@@ -261,8 +261,6 @@ def leggi_record_pdf(contenuto_pdf):
     candidato_corrente = None
     prima_preferenza_in_attesa = None
 
-    fascia_corrente = None
-
     regex_candidato = re.compile(
         r"^\s*(\d+)\s+"
         r"(NID-\d+-\d+)\s+"
@@ -289,19 +287,6 @@ def leggi_record_pdf(contenuto_pdf):
 
             if not testo_pagina:
                 continue
-
-            nuova_fascia = estrai_fascia_eta(testo_pagina)
-
-            if nuova_fascia:
-
-                if (
-                    fascia_corrente is not None
-                    and nuova_fascia != fascia_corrente
-                ):
-                    chiudi_candidato()
-                    prima_preferenza_in_attesa = None
-
-                fascia_corrente = nuova_fascia
 
             righe = testo_pagina.splitlines()
 
@@ -330,7 +315,6 @@ def leggi_record_pdf(contenuto_pdf):
                         "posizione": posizione,
                         "codice": codice,
                         "punteggio": punteggio,
-                        "fascia_eta": fascia_corrente,
                         "preferenze": {},
                     }
 
