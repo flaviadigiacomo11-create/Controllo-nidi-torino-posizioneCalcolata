@@ -108,11 +108,18 @@ def scarica_con_retry(url):
 # INDIVIDUAZIONE AUTOMATICA DEI PDF
 # ============================================================
 
-def trova_pdf_nido(nome_nido):
+
+def trova_pdf_nido(nido):
     """
-    Cerca nella pagina ufficiale il PDF Tempo Lungo
-    del nido indicato.
+    Individua il singolo PDF Tempo Lungo del nido richiesto.
+
+    Cerca il collegamento esclusivamente nella voce HTML
+    (li) che contiene il nome e l'indirizzo del nido.
+    Non risale ai contenitori superiori della pagina.
     """
+
+    nome_nido = normalizza(nido["nome"])
+    indirizzo = normalizza(nido["indirizzo"])
 
     risposta = requests.get(
         PAGINA_COMUNE,
@@ -127,74 +134,58 @@ def trova_pdf_nido(nome_nido):
 
     for link in soup.find_all("a", href=True):
 
-        testo_link = link.get_text(" ", strip=True)
+        testo_link = normalizza(
+            link.get_text(" ", strip=True)
+        )
 
-        # Cerchiamo esclusivamente il collegamento Tempo Lungo.
-        if "tempo lungo" not in normalizza(testo_link):
+        # Solo collegamenti Tempo Lungo.
+        if testo_link != "tempo lungo":
             continue
 
-        # Il contesto del link contiene normalmente il nome del nido.
-        contesto = link.find_parent("li")
+        # Il collegamento deve appartenere alla propria
+        # voce dell'elenco, senza risalire ad altri contenitori.
+        voce = link.find_parent("li")
 
-        if contesto is None:
-            contesto = link.parent
-
-        testo_contesto = contesto.get_text(" ", strip=True)
-
-        # Se il contesto è troppo piccolo, risaliamo nell'HTML.
-        if normalizza(nome_nido) not in normalizza(testo_contesto):
-            genitore = contesto.parent
-
-            if genitore is not None:
-                testo_contesto = genitore.get_text(" ", strip=True)
-
-        if normalizza(nome_nido) not in normalizza(testo_contesto):
+        if voce is None:
             continue
 
-        if "tempo lungo" not in normalizza(testo_contesto):
+        testo_voce = normalizza(
+            voce.get_text(" ", strip=True)
+        )
+
+        # Devono corrispondere sia il nome sia l'indirizzo.
+        if nome_nido not in testo_voce:
             continue
 
-        url_pdf = urljoin(PAGINA_COMUNE, link["href"])
+        if indirizzo not in testo_voce:
+            continue
+
+        url_pdf = urljoin(
+            PAGINA_COMUNE,
+            link["href"]
+        )
 
         if url_pdf not in risultati:
             risultati.append(url_pdf)
 
     if len(risultati) == 0:
         raise RuntimeError(
-            f"PDF Tempo Lungo non trovato per {nome_nido}."
+            f"PDF Tempo Lungo non trovato per "
+            f"{nido['nome']} ({nido['indirizzo']})."
         )
 
     if len(risultati) > 1:
         raise RuntimeError(
-            f"Trovati più PDF per {nome_nido}: {risultati}"
+            f"Trovati più PDF Tempo Lungo per "
+            f"{nido['nome']}: {risultati}"
         )
 
-    return risultati[0]
-
-
-# ============================================================
-# RICONOSCIMENTO DELLA FASCIA D'ETA'
-# ============================================================
-
-def estrai_fascia_eta(testo_pagina):
-    """
-    Estrae la fascia d'età dalla testata della pagina.
-    """
-
-    testo = re.sub(r"\s+", " ", testo_pagina)
-
-    match = re.search(
-        r"Fascia\s+d['’]eta\s*:\s*(.*?)"
-        r"\s*TIPO\s+FREQUENZA\s*:",
-        testo,
-        flags=re.IGNORECASE
+    print(
+        f"PDF selezionato per {nido['nome']}: "
+        f"{risultati[0]}"
     )
 
-    if match:
-        return normalizza(match.group(1))
-
-    return None
-
+    return risultati[0]
 
 # ============================================================
 # PARSING DELLE PREFERENZE
