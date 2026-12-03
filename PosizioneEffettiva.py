@@ -485,18 +485,12 @@ def trova_stato_preferenza(record, nome_nido):
 
 def calcola_posizione_effettiva(record_pdf, nome_nido):
     """
-    Regole di calcolo:
+    Calcola la posizione effettiva senza alcun filtro
+    per fascia d'età.
 
-    1. Individua il candidato con il codice dell'utente.
-    2. Recupera la sua posizione nominale.
-    3. Considera esclusivamente i candidati precedenti.
-    4. Considera esclusivamente la stessa fascia d'età.
-    5. Per ogni candidato precedente controlla SOLO la
-       preferenza relativa al nido e alla frequenza del PDF.
-    6. Conta esclusivamente gli stati "In graduatoria".
-    7. Posizione effettiva = candidati ancora in graduatoria + 1.
-
-    Se mancano dati o posizioni, interrompe il calcolo.
+    Considera tutti i candidati che precedono il codice
+    dell'utente nel PDF e controlla esclusivamente la loro
+    preferenza per il nido e la frequenza richiesti.
     """
 
     candidati_utente = [
@@ -517,12 +511,6 @@ def calcola_posizione_effettiva(record_pdf, nome_nido):
     utente = candidati_utente[0]
 
     posizione_nominale = utente["posizione"]
-    fascia_utente = utente["fascia_eta"]
-
-    if not fascia_utente:
-        raise RuntimeError(
-            "Fascia d'età del candidato non identificata."
-        )
 
     stato_utente = trova_stato_preferenza(
         utente,
@@ -531,45 +519,18 @@ def calcola_posizione_effettiva(record_pdf, nome_nido):
 
     if stato_utente is None:
         raise RuntimeError(
-            f"Non trovo la preferenza esatta "
-            f"{nome_nido} - {FREQUENZA} "
-            f"per il codice utente."
+            f"Preferenza {nome_nido} - {FREQUENZA} "
+            f"non trovata per il codice utente."
         )
 
-    # Solo candidati precedenti, nella stessa fascia d'età.
-    precedenti = [
-        r for r in record_pdf
-        if (
-            r["fascia_eta"] == fascia_utente
-            and r["posizione"] < posizione_nominale
-        )
-    ]
-
-    # Controllo di completezza: devono esserci tutte le
-    # posizioni precedenti, senza buchi o duplicati.
-    posizioni = [r["posizione"] for r in precedenti]
-
-    if len(posizioni) != len(set(posizioni)):
-        raise RuntimeError(
-            "Posizioni duplicate nella fascia d'età."
-        )
-
-    attese = set(range(1, posizione_nominale))
-    presenti = set(posizioni)
-
-    mancanti = sorted(attese - presenti)
-
-    if mancanti:
-        raise RuntimeError(
-            "Parsing incompleto: mancano le posizioni "
-            f"precedenti {mancanti[:20]}."
-        )
+    # Tutti i record che precedono quello dell'utente,
+    # senza distinguere le fasce d'età.
+    indice_utente = record_pdf.index(utente)
+    precedenti = record_pdf[:indice_utente]
 
     ancora_in_graduatoria = 0
     non_piu_in_graduatoria = 0
     senza_preferenza = 0
-
-    dettagli = []
 
     for candidato in precedenti:
 
@@ -583,18 +544,9 @@ def calcola_posizione_effettiva(record_pdf, nome_nido):
             continue
 
         if normalizza(stato) == "in graduatoria":
-
             ancora_in_graduatoria += 1
-
         else:
-
             non_piu_in_graduatoria += 1
-
-        dettagli.append({
-            "posizione": candidato["posizione"],
-            "codice": candidato["codice"],
-            "stato": stato,
-        })
 
     posizione_effettiva = (
         ancora_in_graduatoria + 1
@@ -605,13 +557,11 @@ def calcola_posizione_effettiva(record_pdf, nome_nido):
         "posizione_nominale": posizione_nominale,
         "posizione_effettiva": posizione_effettiva,
         "stato_utente": stato_utente,
-        "fascia_eta": fascia_utente,
         "precedenti_analizzati": len(precedenti),
         "ancora_in_graduatoria": ancora_in_graduatoria,
         "non_piu_in_graduatoria": non_piu_in_graduatoria,
         "senza_preferenza": senza_preferenza,
-    }
-
+    }       
 
 # ============================================================
 # CONTROLLO DI UN SINGOLO NIDO
