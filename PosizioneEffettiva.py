@@ -1,574 +1,759 @@
 
 import io
+import os
 import re
+import sys
+import time
+import unicodedata
+from urllib.parse import urljoin
+
 import requests
 import pdfplumber
 from bs4 import BeautifulSoup
 
-CODICE = "NID-45718-2026"
 
-URL = "https://www.comune.torino.it/schede-informative/graduatoria-nidi-dinfanzia-comunali-convenzione-sezioni-primavera-convenzione"
+# ============================================================
+# CONFIGURAZIONE
+# ============================================================
 
-NIDI_DA_CONTROLLARE = [
-    "Il Cerchio",
-    "Peter Pan",
-    "Gianni Rodari"
+PAGINA_COMUNE = (
+    "https://www.comune.torino.it/schede-informative/"
+    "graduatoria-nidi-dinfanzia-comunali-convenzione-sezioni-primavera-convenzione"
+)
+
+CODICE_UTENTE = "NID-45718-2026"
+FREQUENZA = "Tempo lungo"
+
+NIDI = [
+    {
+        "nome": "Il Cerchio",
+        "indirizzo": "Servais 62",
+    },
+    {
+        "nome": "Peter Pan",
+        "indirizzo": "Beaumont 58",
+    },
+    {
+        "nome": "Gianni Rodari",
+        "indirizzo": "Fossano 16/B",
+    },
 ]
 
-# Denominazione esatta delle preferenze nei PDF
-NOMI_COMPLETI_NIDI = {
-    "Il Cerchio": "Il Cerchio, Servais 62 (Via)",
-    "Peter Pan": "Peter Pan, Beaumont 58 (Via)",
-    "Gianni Rodari": "Gianni Rodari, Fossano 16/B (Via)"
+TIMEOUT = 60
+TENTATIVI_DOWNLOAD = 3
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+    )
 }
 
-headers = {
-    "User-Agent": "Mozilla/5.0"
-}
+
+# ============================================================
+# FUNZIONI GENERALI
+# ============================================================
+
+def normalizza(testo):
+    """Normalizza testo per confronti robusti."""
+    testo = unicodedata.normalize("NFKD", str(testo))
+    testo = "".join(
+        c for c in testo
+        if not unicodedata.combining(c)
+    )
+    testo = testo.lower()
+    testo = re.sub(r"\s+", " ", testo)
+    return testo.strip()
 
 
-# ==========================================
-# CONFIGURAZIONE TELEGRAM
-# ==========================================
+def scarica_con_retry(url):
+    """Scarica un PDF con più tentativi."""
+    ultimo_errore = None
 
-def invia_telegram(messaggio):
+    for tentativo in range(1, TENTATIVI_DOWNLOAD + 1):
+        try:
+            risposta = requests.get(
+                url,
+                headers=HEADERS,
+                timeout=TIMEOUT
+            )
+            risposta.raise_for_status()
 
-    TELEGRAM_TOKEN = "INSERISCI_TOKEN_BOT"
-    TELEGRAM_CHAT_ID = "INSERISCI_CHAT_ID_GRUPPO"
+            contenuto = risposta.content
 
-    url_telegram = (
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+            if not contenuto.startswith(b"%PDF"):
+                raise ValueError(
+                    "Il contenuto scaricato non sembra essere un PDF."
+                )
+
+            return contenuto
+
+        except Exception as errore:
+            ultimo_errore = errore
+            print(
+                f"Tentativo {tentativo}/{TENTATIVI_DOWNLOAD} "
+                f"fallito per {url}: {errore}"
+            )
+
+            if tentativo < TENTATIVI_DOWNLOAD:
+                time.sleep(3 * tentativo)
+
+    raise RuntimeError(
+        f"Download non riuscito dopo "
+        f"{TENTATIVI_DOWNLOAD} tentativi: {ultimo_errore}"
     )
 
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": messaggio
-    }
 
-    risposta = requests.post(
-        url_telegram,
-        data=payload,
-        timeout=30
+# ============================================================
+# INDIVIDUAZIONE AUTOMATICA DEI PDF
+# ============================================================
+
+def trova_pdf_nido(nome_nido):
+    """
+    Cerca nella pagina ufficiale il PDF Tempo Lungo
+    del nido indicato.
+    """
+
+    risposta = requests.get(
+        PAGINA_COMUNE,
+        headers=HEADERS,
+        timeout=TIMEOUT
     )
-
     risposta.raise_for_status()
 
-    risultato = risposta.json()
+    soup = BeautifulSoup(risposta.text, "html.parser")
 
-    if not risultato.get("ok"):
-        raise Exception(f"Errore Telegram: {risultato}")
+    risultati = []
 
-    print("Messaggio Telegram inviato correttamente.")
+    for link in soup.find_all("a", href=True):
+
+        testo_link = link.get_text(" ", strip=True)
+
+        # Cerchiamo esclusivamente il collegamento Tempo Lungo.
+        if "tempo lungo" not in normalizza(testo_link):
+            continue
+
+        # Il contesto del link contiene normalmente il nome del nido.
+        contesto = link.find_parent("li")
+
+        if contesto is None:
+            contesto = link.parent
+
+        testo_contesto = contesto.get_text(" ", strip=True)
+
+        # Se il contesto è troppo piccolo, risaliamo nell'HTML.
+        if normalizza(nome_nido) not in normalizza(testo_contesto):
+            genitore = contesto.parent
+
+            if genitore is not None:
+                testo_contesto = genitore.get_text(" ", strip=True)
+
+        if normalizza(nome_nido) not in normalizza(testo_contesto):
+            continue
+
+        if "tempo lungo" not in normalizza(testo_contesto):
+            continue
+
+        url_pdf = urljoin(PAGINA_COMUNE, link["href"])
+
+        if url_pdf not in risultati:
+            risultati.append(url_pdf)
+
+    if len(risultati) == 0:
+        raise RuntimeError(
+            f"PDF Tempo Lungo non trovato per {nome_nido}."
+        )
+
+    if len(risultati) > 1:
+        raise RuntimeError(
+            f"Trovati più PDF per {nome_nido}: {risultati}"
+        )
+
+    return risultati[0]
 
 
-# ==========================================
-# RICERCA PDF
-# ==========================================
+# ============================================================
+# RICONOSCIMENTO DELLA FASCIA D'ETA'
+# ============================================================
 
-def trova_pdf():
+def estrai_fascia_eta(testo_pagina):
+    """
+    Estrae la fascia d'età dalla testata della pagina.
+    """
 
-    r = requests.get(URL, headers=headers, timeout=30)
-    r.raise_for_status()
-
-    soup = BeautifulSoup(r.text, "html.parser")
-
-    pdf_trovati = {}
-
-    for li in soup.find_all("li"):
-
-        testo_completo = li.get_text(" ", strip=True)
-
-        for nido in NIDI_DA_CONTROLLARE:
-
-            if nido.lower() in testo_completo.lower():
-
-                for link in li.find_all("a", href=True):
-
-                    testo_link = link.get_text(" ", strip=True)
-
-                    if "tempo lungo" in testo_link.lower():
-
-                        href = link["href"]
-
-                        if href.startswith("/"):
-                            href = "https://www.comune.torino.it" + href
-
-                        pdf_trovati[nido] = href
-
-                        print(f"Trovato PDF {nido}")
-                        print(href)
-
-    return pdf_trovati
-
-
-# ==========================================
-# ESTRAZIONE DEI SINGOLI CANDIDATI
-# ==========================================
-
-def rileva_frequenza_pdf(testo):
-
-    intestazione = testo[:5000].lower()
+    testo = re.sub(r"\s+", " ", testo_pagina)
 
     match = re.search(
-        r"tempo\s+(lungo|breve)",
-        intestazione
+        r"Fascia\s+d['’]eta\s*:\s*(.*?)"
+        r"\s*TIPO\s+FREQUENZA\s*:",
+        testo,
+        flags=re.IGNORECASE
     )
 
-    if not match:
-        raise ValueError(
-            "Impossibile identificare Tempo Lungo o Tempo Breve "
-            "nell'intestazione del PDF."
-        )
-
-    return "Tempo " + match.group(1).capitalize()
-def estrai_candidati(testo):
-
-    candidati = []
-
-    # Ogni candidato inizia con:
-    # POSIZIONE + CODICE + PUNTEGGIO
-
-    pattern = re.compile(
-        r"(?<!\d)(\d{1,3})\s+"
-        r"(NID-\d+-\d+)\s+"
-        r"(\d{4,6})(?!\d)"
-    )
-
-    corrispondenze = list(pattern.finditer(testo))
-
-    for i, match in enumerate(corrispondenze):
-
-        inizio = match.start()
-
-        if i + 1 < len(corrispondenze):
-            fine = corrispondenze[i + 1].start()
-        else:
-            fine = len(testo)
-
-        record = testo[inizio:fine]
-
-        candidati.append({
-            "posizione": int(match.group(1)),
-            "codice": match.group(2),
-            "punteggio": int(match.group(3)),
-            "testo": record
-        })
-
-    return candidati
-
-
-# ==========================================
-# ESTRAZIONE DELLO STATO DELLA PREFERENZA
-# ==========================================
-
-def estrai_stato_preferenza(record, nome_nido, frequenza):
-
-    preferenze = list(
-        re.finditer(r"(?<!\d)(\d{1,2})\)\s*", record)
-    )
-
-    for i, match in enumerate(preferenze):
-
-        inizio = match.end()
-
-        if i + 1 < len(preferenze):
-            fine = preferenze[i + 1].start()
-        else:
-            fine = len(record)
-
-        preferenza = record[inizio:fine]
-
-        preferenza = re.sub(
-            r"Pagina\s+\d+\s+di\s+\d+.*$",
-            "",
-            preferenza,
-            flags=re.IGNORECASE | re.DOTALL
-        )
-
-        # Verifica il nido
-        if nome_nido.casefold() not in preferenza.casefold():
-            continue
-
-        # Verifica la frequenza esatta del PDF
-        pattern_frequenza = (
-            r"\b" + re.escape(frequenza) + r"\b"
-        )
-
-        match_frequenza = re.search(
-            pattern_frequenza,
-            preferenza,
-            flags=re.IGNORECASE
-        )
-
-        if not match_frequenza:
-            continue
-
-        # Lo stato si trova subito dopo la frequenza
-        testo_successivo = preferenza[match_frequenza.end():]
-
-        testo_successivo = re.sub(
-            r"^\s*[-–—]\s*",
-            "",
-            testo_successivo
-        )
-
-        testo_successivo = re.sub(
-            r"\s+",
-            " ",
-            testo_successivo
-        ).strip()
-
-        # Il primo campo dopo la frequenza è lo stato
-        if testo_successivo:
-            return testo_successivo.split(" - ")[0].strip()
+    if match:
+        return normalizza(match.group(1))
 
     return None
 
 
-# ==========================================
-# ANALISI PDF E CALCOLO POSIZIONE
-# ==========================================
+# ============================================================
+# PARSING DELLE PREFERENZE
+# ============================================================
 
-def cerca_codice_in_pdf(url_pdf, nome_nido):
+def parse_preferenza(testo):
+    """
+    Estrae:
+    - numero preferenza
+    - nome nido
+    - frequenza
+    - stato
 
-    print(f"\nScarico {url_pdf}")
+    Esempio:
+    1) Il Cerchio, Servais 62 (Via) -
+       Tempo lungo - In graduatoria
+    """
 
-    r = requests.get(
-        url_pdf,
-        headers=headers,
-        timeout=60
+    testo = re.sub(r"\s+", " ", testo).strip()
+
+    match = re.match(
+        r"^\s*(\d+)\)\s*(.*?)\s*-\s*"
+        r"(Tempo\s+(?:lungo|breve))\s*-\s*(.*?)\s*$",
+        testo,
+        flags=re.IGNORECASE
     )
 
-    r.raise_for_status()
+    if not match:
+        return None
 
-    contenuto = io.BytesIO(r.content)
+    numero = int(match.group(1))
+    descrizione_nido = match.group(2).strip()
+    frequenza = match.group(3).strip()
+    stato = match.group(4).strip()
 
-    testo_completo = ""
+    # Il nome del nido è la parte precedente all'indirizzo.
+    nome_nido = descrizione_nido.split(",", 1)[0].strip()
 
-    with pdfplumber.open(contenuto) as pdf:
+    return {
+        "numero": numero,
+        "nome_nido": nome_nido,
+        "frequenza": normalizza(frequenza),
+        "stato": stato,
+        "testo": testo,
+    }
+
+
+# ============================================================
+# PARSING COMPLETO DEL PDF
+# ============================================================
+
+def leggi_record_pdf(contenuto_pdf):
+    """
+    Ricostruisce i record dei candidati.
+
+    CORREZIONE IMPORTANTE:
+    Nel testo estratto dal PDF la preferenza 1) può comparire
+    PRIMA della riga con posizione e codice del candidato.
+
+    Quindi:
+    - la preferenza 1) viene conservata temporaneamente;
+    - viene assegnata al successivo candidato individuato;
+    - le preferenze 2), 3), ecc. vengono assegnate al candidato
+      già aperto;
+    - quando compare una nuova preferenza 1), il record precedente
+      viene chiuso.
+
+    La fascia d'età viene mantenuta separata per ogni record.
+    """
+
+    record_finali = []
+
+    candidato_corrente = None
+    prima_preferenza_in_attesa = None
+
+    fascia_corrente = None
+
+    regex_candidato = re.compile(
+        r"^\s*(\d+)\s+"
+        r"(NID-\d+-\d+)\s+"
+        r"(\d+)\s*$"
+    )
+
+    regex_preferenza = re.compile(
+        r"^\s*(\d+)\)\s*(.*)$"
+    )
+
+    def chiudi_candidato():
+        nonlocal candidato_corrente
+
+        if candidato_corrente is not None:
+            record_finali.append(candidato_corrente)
+
+        candidato_corrente = None
+
+    with pdfplumber.open(io.BytesIO(contenuto_pdf)) as pdf:
 
         for pagina in pdf.pages:
 
-            testo_pagina = pagina.extract_text() or ""
+            testo_pagina = pagina.extract_text()
 
-            testo_completo += testo_pagina + "\n"
+            if not testo_pagina:
+                continue
 
-    # Estrae i singoli candidati
-    candidati = estrai_candidati(testo_completo)
+            nuova_fascia = estrai_fascia_eta(testo_pagina)
 
-    print(
-        f"Candidati estratti dal PDF: {len(candidati)}"
-    )
+            if nuova_fascia:
 
-    # Cerca il proprio codice
-    mio_candidato = None
+                if (
+                    fascia_corrente is not None
+                    and nuova_fascia != fascia_corrente
+                ):
+                    chiudi_candidato()
+                    prima_preferenza_in_attesa = None
 
-    for candidato in candidati:
+                fascia_corrente = nuova_fascia
 
-        if candidato["codice"] == CODICE:
+            righe = testo_pagina.splitlines()
 
-            mio_candidato = candidato
-            break
+            for riga in righe:
 
-    if mio_candidato is None:
+                riga = riga.strip()
 
-        print("Codice non trovato.")
+                if not riga:
+                    continue
 
+                # ------------------------------------------------
+                # 1. RIGA DEL CANDIDATO
+                # ------------------------------------------------
+
+                match_candidato = regex_candidato.match(riga)
+
+                if match_candidato:
+
+                    chiudi_candidato()
+
+                    posizione = int(match_candidato.group(1))
+                    codice = match_candidato.group(2)
+                    punteggio = int(match_candidato.group(3))
+
+                    candidato_corrente = {
+                        "posizione": posizione,
+                        "codice": codice,
+                        "punteggio": punteggio,
+                        "fascia_eta": fascia_corrente,
+                        "preferenze": {},
+                    }
+
+                    # La preferenza 1) precedente appartiene
+                    # proprio a questo candidato.
+                    if prima_preferenza_in_attesa is not None:
+
+                        candidato_corrente["preferenze"][1] = (
+                            prima_preferenza_in_attesa
+                        )
+
+                        prima_preferenza_in_attesa = None
+
+                    continue
+
+                # ------------------------------------------------
+                # 2. RIGA DI UNA PREFERENZA
+                # ------------------------------------------------
+
+                match_preferenza = regex_preferenza.match(riga)
+
+                if match_preferenza:
+
+                    numero = int(match_preferenza.group(1))
+                    contenuto = match_preferenza.group(2).strip()
+
+                    testo_preferenza = (
+                        f"{numero}) {contenuto}"
+                    )
+
+                    # Nuova preferenza 1).
+                    if numero == 1:
+
+                        if (
+                            candidato_corrente is not None
+                            and 1 not in candidato_corrente["preferenze"]
+                        ):
+                            # Caso alternativo: la preferenza 1)
+                            # viene estratta dopo la riga candidato.
+                            candidato_corrente["preferenze"][1] = (
+                                testo_preferenza
+                            )
+
+                        else:
+                            # Caso verificato nei PDF:
+                            # la preferenza 1) precede il candidato
+                            # successivo.
+                            chiudi_candidato()
+
+                            prima_preferenza_in_attesa = (
+                                testo_preferenza
+                            )
+
+                    else:
+
+                        if candidato_corrente is not None:
+
+                            candidato_corrente["preferenze"][numero] = (
+                                testo_preferenza
+                            )
+
+                    continue
+
+                # ------------------------------------------------
+                # 3. EVENTUALI RIGHE SPEZZATE
+                # ------------------------------------------------
+
+                # Se una preferenza è stata spezzata su più righe,
+                # aggiungiamo la continuazione all'ultima preferenza.
+                if candidato_corrente is not None:
+
+                    if candidato_corrente["preferenze"]:
+
+                        numeri = list(
+                            candidato_corrente["preferenze"].keys()
+                        )
+
+                        ultimo_numero = max(numeri)
+
+                        if not re.search(
+                            r"Pagina\s+\d+\s+di\s+\d+",
+                            riga,
+                            flags=re.IGNORECASE
+                        ):
+                            candidato_corrente["preferenze"][
+                                ultimo_numero
+                            ] += " " + riga
+
+                elif prima_preferenza_in_attesa is not None:
+
+                    prima_preferenza_in_attesa += " " + riga
+
+        chiudi_candidato()
+
+    if not record_finali:
+        raise RuntimeError(
+            "Nessun candidato trovato nel PDF. "
+            "Possibile errore di estrazione del documento."
+        )
+
+    return record_finali
+
+
+# ============================================================
+# RICERCA DELLA PREFERENZA ESATTA
+# ============================================================
+
+def trova_stato_preferenza(record, nome_nido):
+    """
+    Restituisce lo stato della preferenza corrispondente
+    ESATTAMENTE al nido richiesto e a Tempo Lungo.
+
+    Non considera le preferenze di altri nidi.
+    """
+
+    preferenze = record["preferenze"]
+
+    trovate = []
+
+    for numero in sorted(preferenze.keys()):
+
+        preferenza = parse_preferenza(
+            preferenze[numero]
+        )
+
+        if preferenza is None:
+            continue
+
+        if (
+            normalizza(preferenza["nome_nido"])
+            == normalizza(nome_nido)
+            and preferenza["frequenza"]
+            == normalizza(FREQUENZA)
+        ):
+            trovate.append(preferenza["stato"])
+
+    if len(trovate) == 0:
         return None
 
-    posizione_nominale = mio_candidato["posizione"]
+    if len(trovate) > 1:
+        raise RuntimeError(
+            f"Più preferenze corrispondenti per {nome_nido} "
+            f"nel candidato {record['codice']}."
+        )
 
-    # Stato della propria preferenza per il nido
-    stato_personale = estrai_stato_preferenza(
-        mio_candidato["testo"],
+    return trovate[0]
+
+
+# ============================================================
+# CALCOLO DELLA POSIZIONE EFFETTIVA
+# ============================================================
+
+def calcola_posizione_effettiva(record_pdf, nome_nido):
+    """
+    Regole di calcolo:
+
+    1. Individua il candidato con il codice dell'utente.
+    2. Recupera la sua posizione nominale.
+    3. Considera esclusivamente i candidati precedenti.
+    4. Considera esclusivamente la stessa fascia d'età.
+    5. Per ogni candidato precedente controlla SOLO la
+       preferenza relativa al nido e alla frequenza del PDF.
+    6. Conta esclusivamente gli stati "In graduatoria".
+    7. Posizione effettiva = candidati ancora in graduatoria + 1.
+
+    Se mancano dati o posizioni, interrompe il calcolo.
+    """
+
+    candidati_utente = [
+        r for r in record_pdf
+        if r["codice"] == CODICE_UTENTE
+    ]
+
+    if len(candidati_utente) == 0:
+        raise RuntimeError(
+            f"Codice {CODICE_UTENTE} non trovato nel PDF."
+        )
+
+    if len(candidati_utente) > 1:
+        raise RuntimeError(
+            f"Codice {CODICE_UTENTE} presente più volte nel PDF."
+        )
+
+    utente = candidati_utente[0]
+
+    posizione_nominale = utente["posizione"]
+    fascia_utente = utente["fascia_eta"]
+
+    if not fascia_utente:
+        raise RuntimeError(
+            "Fascia d'età del candidato non identificata."
+        )
+
+    stato_utente = trova_stato_preferenza(
+        utente,
         nome_nido
     )
 
-    if stato_personale is None:
-
-        raise ValueError(
-            f"Preferenza Tempo lungo di {nome_nido} "
-            f"non trovata per {CODICE}"
+    if stato_utente is None:
+        raise RuntimeError(
+            f"Non trovo la preferenza esatta "
+            f"{nome_nido} - {FREQUENZA} "
+            f"per il codice utente."
         )
 
-    # ======================================
-    # CONTEGGIO DEI CANDIDATI PRECEDENTI
-    # ======================================
+    # Solo candidati precedenti, nella stessa fascia d'età.
+    precedenti = [
+        r for r in record_pdf
+        if (
+            r["fascia_eta"] == fascia_utente
+            and r["posizione"] < posizione_nominale
+        )
+    ]
 
-    candidati_non_in_graduatoria = 0
-    candidati_in_graduatoria = 0
+    # Controllo di completezza: devono esserci tutte le
+    # posizioni precedenti, senza buchi o duplicati.
+    posizioni = [r["posizione"] for r in precedenti]
 
-    for candidato in candidati:
+    if len(posizioni) != len(set(posizioni)):
+        raise RuntimeError(
+            "Posizioni duplicate nella fascia d'età."
+        )
 
-        # Considera esclusivamente le posizioni
-        # numericamente precedenti alla propria
+    attese = set(range(1, posizione_nominale))
+    presenti = set(posizioni)
 
-        if not (
-            1 <= candidato["posizione"] < posizione_nominale
-        ):
-            continue
+    mancanti = sorted(attese - presenti)
 
-        # Legge lo stato SOLO della preferenza
-        # relativa al nido che stiamo controllando
+    if mancanti:
+        raise RuntimeError(
+            "Parsing incompleto: mancano le posizioni "
+            f"precedenti {mancanti[:20]}."
+        )
 
-        stato = estrai_stato_preferenza(
-            candidato["testo"],
+    ancora_in_graduatoria = 0
+    non_piu_in_graduatoria = 0
+    senza_preferenza = 0
+
+    dettagli = []
+
+    for candidato in precedenti:
+
+        stato = trova_stato_preferenza(
+            candidato,
             nome_nido
         )
 
-        # Se il candidato non ha questa preferenza
-        # non viene considerato in questo conteggio
-
         if stato is None:
+            senza_preferenza += 1
             continue
 
-        if stato.casefold() == "in graduatoria":
+        if normalizza(stato) == "in graduatoria":
 
-            candidati_in_graduatoria += 1
+            ancora_in_graduatoria += 1
 
         else:
 
-            candidati_non_in_graduatoria += 1
+            non_piu_in_graduatoria += 1
 
-    # Controllo di sicurezza
-    if candidati_non_in_graduatoria > posizione_nominale - 1:
-
-        raise ValueError(
-            "Errore nel conteggio: candidati non in graduatoria "
-            "superiori alle posizioni precedenti."
-        )
+        dettagli.append({
+            "posizione": candidato["posizione"],
+            "codice": candidato["codice"],
+            "stato": stato,
+        })
 
     posizione_effettiva = (
-        posizione_nominale - candidati_non_in_graduatoria
+        ancora_in_graduatoria + 1
     )
 
     return {
+        "nido": nome_nido,
         "posizione_nominale": posizione_nominale,
         "posizione_effettiva": posizione_effettiva,
-        "stato": stato_personale,
-        "candidati_non_in_graduatoria":
-            candidati_non_in_graduatoria,
-        "candidati_in_graduatoria":
-            candidati_in_graduatoria,
-        "frequenza": frequenza
-    }
-def cerca_codice_in_pdf(url_pdf, nome_nido):
-
-    print(f"\nScarico {url_pdf}")
-
-    r = requests.get(
-        url_pdf,
-        headers=headers,
-        timeout=60
-    )
-
-    r.raise_for_status()
-
-    contenuto = io.BytesIO(r.content)
-
-    testo_completo = ""
-
-    with pdfplumber.open(contenuto) as pdf:
-
-        for pagina in pdf.pages:
-            testo_completo += (pagina.extract_text() or "") + "\n"
-
-    # Identifica la categoria del PDF
-    frequenza = rileva_frequenza_pdf(testo_completo)
-
-    print(f"Nido: {nome_nido}")
-    print(f"Frequenza PDF: {frequenza}")
-
-    # Estrae i candidati
-    candidati = estrai_candidati(testo_completo)
-
-    # Elimina eventuali duplicati dello stesso codice
-    candidati_unici = {}
-
-    for candidato in candidati:
-        candidati_unici[candidato["codice"]] = candidato
-
-    candidati = list(candidati_unici.values())
-
-    # Individua il candidato
-    mio_candidato = next(
-        (
-            c for c in candidati
-            if c["codice"] == CODICE
-        ),
-        None
-    )
-
-    if mio_candidato is None:
-        return None
-
-    posizione_nominale = mio_candidato["posizione"]
-
-    # Stato della propria preferenza
-    stato_personale = estrai_stato_preferenza(
-        mio_candidato["testo"],
-        NOMI_COMPLETI_NIDI[nome_nido],
-        frequenza
-    )
-
-    if stato_personale is None:
-        raise ValueError(
-            f"Stato della preferenza non leggibile per {nome_nido} "
-            f"- {frequenza}"
-        )
-
-    candidati_non_in_graduatoria = 0
-    candidati_in_graduatoria = 0
-
-    codici_controllati = set()
-
-    for candidato in candidati:
-
-        posizione = candidato["posizione"]
-
-        # Solo posizioni precedenti alla propria
-        if not (1 <= posizione < posizione_nominale):
-            continue
-
-        if candidato["codice"] in codici_controllati:
-            continue
-
-        codici_controllati.add(candidato["codice"])
-
-        stato = estrai_stato_preferenza(
-            candidato["testo"],
-            NOMI_COMPLETI_NIDI[nome_nido],
-            frequenza
-        )
-
-        # Esclude chi non ha la preferenza richiesta
-        if stato is None:
-            continue
-
-        if stato.casefold() == "in graduatoria":
-            candidati_in_graduatoria += 1
-        else:
-            candidati_non_in_graduatoria += 1
-
-    # Controllo di sicurezza
-    if candidati_non_in_graduatoria > posizione_nominale - 1:
-        raise ValueError(
-            "Errore nel conteggio: candidati non in graduatoria "
-            "superiori alle posizioni precedenti."
-        )
-
-    posizione_effettiva = (
-        posizione_nominale - candidati_non_in_graduatoria
-    )
-
-    return {
-        "posizione_nominale": posizione_nominale,
-        "posizione_effettiva": posizione_effettiva,
-        "stato": stato_personale,
-        "candidati_non_in_graduatoria":
-            candidati_non_in_graduatoria,
-        "candidati_in_graduatoria":
-            candidati_in_graduatoria,
-        "frequenza": frequenza
+        "stato_utente": stato_utente,
+        "fascia_eta": fascia_utente,
+        "precedenti_analizzati": len(precedenti),
+        "ancora_in_graduatoria": ancora_in_graduatoria,
+        "non_piu_in_graduatoria": non_piu_in_graduatoria,
+        "senza_preferenza": senza_preferenza,
     }
 
 
-# ==========================================
-# PROGRAMMA PRINCIPALE
-# ==========================================
+# ============================================================
+# CONTROLLO DI UN SINGOLO NIDO
+# ============================================================
 
-def main():
+def controlla_nido(nido):
 
-    print("=" * 60)
-    print(f"RICERCA CODICE: {CODICE}")
-    print("=" * 60)
+    nome_nido = nido["nome"]
 
-    try:
+    print(f"\nControllo: {nome_nido}")
 
-        pdfs = trova_pdf()
+    url_pdf = trova_pdf_nido(nome_nido)
 
-        if not pdfs:
+    print(f"PDF trovato: {url_pdf}")
 
-            print("Nessun PDF trovato.")
-            return
+    contenuto_pdf = scarica_con_retry(url_pdf)
 
-        messaggio = "GRADUATORIE NIDI TORINO\n\n"
+    record = leggi_record_pdf(contenuto_pdf)
 
-        messaggio += f"Codice: {CODICE}\n\n"
+    risultato = calcola_posizione_effettiva(
+        record,
+        nome_nido
+    )
 
-        for nido in NIDI_DA_CONTROLLARE:
+    risultato["url_pdf"] = url_pdf
 
-            print("\n" + "=" * 50)
-            print(f"NIDO: {nido}")
+    return risultato
 
-            if nido not in pdfs:
 
-                messaggio += (
-                    f"{nido}\n"
-                    f"PDF NON TROVATO\n\n"
-                )
+# ============================================================
+# TELEGRAM
+# ============================================================
 
-                continue
+def invia_telegram(messaggio):
 
-            risultato = cerca_codice_in_pdf(
-                pdfs[nido],
-                NOMI_COMPLETI_NIDI[nido]
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+
+    chat_ids = (
+        os.environ.get("TELEGRAM_CHAT_IDS")
+        or os.environ.get("TELEGRAM_CHAT_ID")
+        or ""
+    )
+
+    if not token:
+        raise RuntimeError(
+            "Secret TELEGRAM_BOT_TOKEN mancante."
+        )
+
+    if not chat_ids.strip():
+        raise RuntimeError(
+            "Secret TELEGRAM_CHAT_ID o TELEGRAM_CHAT_IDS mancante."
+        )
+
+    destinatari = [
+        x.strip()
+        for x in chat_ids.split(",")
+        if x.strip()
+    ]
+
+    url = (
+        f"https://api.telegram.org/bot{token}/sendMessage"
+    )
+
+    for chat_id in destinatari:
+
+        risposta = requests.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": messaggio,
+                "disable_web_page_preview": True,
+            },
+            timeout=30
+        )
+
+        risposta.raise_for_status()
+
+        dati = risposta.json()
+
+        if not dati.get("ok"):
+            raise RuntimeError(
+                f"Errore Telegram per chat {chat_id}: {dati}"
             )
 
-            if risultato is None:
+        print(f"Messaggio Telegram inviato a {chat_id}")
 
-                messaggio += (
-                    f"{nido}\n"
-                    f"CODICE NON TROVATO\n\n"
-                )
 
-                continue
+# ============================================================
+# CREAZIONE DEL RIEPILOGO
+# ============================================================
 
-            print(
-                "Posizione nominale:",
-                risultato["posizione_nominale"]
+def crea_messaggio(risultati, errori):
+
+    data = time.strftime("%d/%m/%Y %H:%M")
+
+    righe = [
+        "📊 CONTROLLO GRADUATORIE NIDI TORINO",
+        f"Data controllo: {data}",
+        f"Codice domanda: {CODICE_UTENTE}",
+        "",
+        "Nido | Posizione nominale | Posizione effettiva | Stato",
+        "-----------------------------------------------",
+    ]
+
+    for risultato in risultati:
+
+        righe.append(
+            f"{risultato['nido']} | "
+            f"{risultato['posizione_nominale']} | "
+            f"{risultato['posizione_effettiva']} | "
+            f"{risultato['stato_utente']}"
+        )
+
+    if errori:
+
+        righe.extend([
+            "",
+            "⚠️ VERIFICA NON COMPLETATA",
+            "Uno o più PDF non sono stati verificati:",
+        ])
+
+        for nome_nido, errore in errori:
+            righe.append(
+                f"- {nome_nido}: {errore}"
             )
 
-            print(
-                "Posizione effettiva:",
-                risultato["posizione_effettiva"]
-            )
+    else:
 
-            print(
-                "Stato:",
-                risultato["stato"]
-            )
+        righe.extend([
+            "",
+            "✅ Controllo completato per tutti e tre i nidi.",
+        ])
 
-            print(
-                "Candidati non più in graduatoria:",
-                risultato["candidati_non_in_graduatoria"]
-            )
-
-            print(
-                "Candidati ancora in graduatoria:",
-                risultato["candidati_in_graduatoria"]
-            )
-
-            messaggio += (
-                f"{nido}\n"
-                f"Posizione nominale: "
-                f"{risultato['posizione_nominale']}\n"
-                f"Posizione effettiva: "
-                f"{risultato['posizione_effettiva']}\n"
-                f"Stato: {risultato['stato']}\n\n"
-            )
-
-        print("\n" + "=" * 50)
-        print("MESSAGGIO TELEGRAM:")
-        print(messaggio)
-
-        # INVIO SOLO TELEGRAM
-        invia_telegram(messaggio)
-
-    except Exception as e:
-
-        print("ERRORE:", e)
-
-
-if __name__ == "__main__":
-    main()
+    righe.extend([
+        "",
+  
