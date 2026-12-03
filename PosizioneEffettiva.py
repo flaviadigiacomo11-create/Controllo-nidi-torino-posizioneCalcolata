@@ -756,4 +756,68 @@ def crea_messaggio(risultati, errori):
 
     righe.extend([
         "",
-  
+  "Criterio: vengono conteggiati soltanto i candidati "
+        "precedenti ancora 'In graduatoria' nella preferenza "
+        "esatta del nido e della frequenza.",
+    ])
+
+    return "\n".join(righe)
+
+
+# ============================================================
+# PROGRAMMA PRINCIPALE
+# ============================================================
+
+def main():
+
+    risultati = []
+    errori = []
+
+    print("AVVIO CONTROLLO GRADUATORIE NIDI TORINO")
+
+    for nido in NIDI:
+
+        try:
+
+            risultato = controlla_nido(nido)
+
+            risultati.append(risultato)
+
+            print(
+                f"{risultato['nido']}: "
+                f"nominale {risultato['posizione_nominale']}, "
+                f"effettiva {risultato['posizione_effettiva']}, "
+                f"stato {risultato['stato_utente']}"
+            )
+
+        except Exception as errore:
+
+            print(
+                f"ERRORE {nido['nome']}: {errore}"
+            )
+
+            errori.append((
+                nido["nome"],
+                str(errore)
+            ))
+
+    messaggio = crea_messaggio(
+        risultati,
+        errori
+    )
+
+    print("\n" + messaggio)
+
+    # Invia comunque il riepilogo, anche se un PDF
+    # non è stato possibile verificare.
+    invia_telegram(messaggio)
+
+    # GitHub Actions segnalerà l'esecuzione come fallita
+    # se uno o più PDF non sono stati verificati.
+    if errori:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+    
