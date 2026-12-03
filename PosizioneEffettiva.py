@@ -623,7 +623,7 @@ def controlla_nido(nido):
 
     print(f"\nControllo: {nome_nido}")
 
-    url_pdf = trova_pdf_nido(nome_nido)
+    url_pdf = trova_pdf_nido(nido)
 
     print(f"PDF trovato: {url_pdf}")
 
